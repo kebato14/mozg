@@ -752,7 +752,7 @@ async def handle_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"⏳ Загружаю в «{label}»...")
 
         # Получаем файл из Telegram по file_id
-        file_obj = await context.bot.get_file(pending["file_id"])
+        file_obj = await context.bot.get_file(pending["file_id"], read_timeout=60, connect_timeout=30)
 
         # Генерируем номер документа
         doc_number = registry.next_doc_number()
@@ -762,7 +762,7 @@ async def handle_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Скачиваем во временный файл
         with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tmp:
             tmp_path = tmp.name
-        await file_obj.download_to_drive(tmp_path)
+        await file_obj.download_to_drive(tmp_path, read_timeout=120, connect_timeout=30)
 
         # Загружаем в папку категории (фоновый поток)
         from gdrive import upload_file
@@ -962,7 +962,16 @@ def start_health_server():
 # ─── Запуск ──────────────────────────────────────────────────────────────────
 
 def main():
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(TELEGRAM_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(60)
+        .write_timeout(120)
+        .pool_timeout(30)
+        .get_updates_read_timeout(60)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("new", new_task_command))
