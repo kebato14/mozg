@@ -8,3 +8,19 @@ token.json
 google_credentials.json
 registry.db
 *.log
+
+# Базы с рабочими данными (сотрудники, заявки, переписка групп)
+*.db
+*.db-journal
+
+# Снимки цен iiko (коммерческие данные)
+price_snapshot.json
+incoming_prices_snapshot.json
+
+# Логи запуска
+agent.log
+agent_error.log
+bot.log
+
+# Отдельный проект Hotdogger (свой git-репозиторий)
+РЕМОНТ/

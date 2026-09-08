@@ -84,25 +84,40 @@ def upload_file(local_path: str, filename: str, mimetype: str = "image/jpeg", fo
     if parent_id:
         metadata["parents"] = [parent_id]
 
-    # Для файлов до 5MB — простая загрузка (быстрее)
-    # Для больших — resumable с оптимальным chunk
-    if file_size < 5 * 1024 * 1024:
-        media = MediaFileUpload(local_path, mimetype=mimetype, resumable=False)
-    else:
-        media = MediaFileUpload(local_path, mimetype=mimetype, resumable=True,
-                                chunksize=2 * 1024 * 1024)  # 2MB chunks
+    # resumable=True позволяет докачивать при обрыве соединения.
+    # chunksize поменьше — устойчивее к нестабильной сети.
+    media = MediaFileUpload(
+        local_path, mimetype=mimetype, resumable=True,
+        chunksize=1024 * 1024  # 1MB chunks
+    )
 
-    file = service.files().create(
+    request = service.files().create(
         body=metadata,
         media_body=media,
         fields="id, webViewLink"
-    ).execute()
+    )
 
-    # Открываем доступ по ссылке
+    # Грузим по частям; при сетевом обрыве повторяем текущий чанк (до 5 раз)
+    import time
+    from googleapiclient.errors import HttpError
+    file = None
+    response = None
+    retries = 0
+    while response is None:
+        try:
+            _status, response = request.next_chunk(num_retries=5)
+        except (HttpError, OSError, ConnectionError) as e:
+            retries += 1
+            if retries > 5:
+                raise
+            time.sleep(2 * retries)  # пауза перед повтором
+    file = response
+
+    # Открываем доступ по ссылке (с автоповтором)
     service.permissions().create(
         fileId=file["id"],
         body={"type": "anyone", "role": "reader"}
-    ).execute()
+    ).execute(num_retries=5)
 
     return {
         "id": file["id"],

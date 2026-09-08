@@ -128,4 +128,56 @@ def get_stats() -> dict:
     return {"total": total, "today": today}
 
 
+# ─── Сообщения рабочих групп (для анализа переписки) ─────────────────────────
+
+def init_group_db():
+    with get_conn() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS group_messages (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id     INTEGER NOT NULL,
+                chat_title  TEXT,
+                msg_id      INTEGER,
+                user_id     INTEGER,
+                user_name   TEXT,
+                text        TEXT,
+                created_at  TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_gm_chat_date ON group_messages(chat_id, created_at)")
+        conn.commit()
+
+
+def log_group_message(chat_id, chat_title, msg_id, user_id, user_name, text):
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute("""
+            INSERT INTO group_messages (chat_id, chat_title, msg_id, user_id, user_name, text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (chat_id, chat_title, msg_id, user_id, user_name, text, created_at))
+        conn.commit()
+
+
+def get_group_messages(chat_id, day: str) -> list:
+    """Сообщения одной группы за конкретный день (YYYY-MM-DD)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM group_messages WHERE chat_id = ? AND created_at LIKE ? ORDER BY created_at",
+            (chat_id, f"{day}%")
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_active_groups(day: str) -> list:
+    """Группы, где были сообщения за день. Возвращает [{chat_id, chat_title, cnt}]."""
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT chat_id, MAX(chat_title) as chat_title, COUNT(*) as cnt
+            FROM group_messages WHERE created_at LIKE ?
+            GROUP BY chat_id
+        """, (f"{day}%",)).fetchall()
+    return [dict(r) for r in rows]
+
+
 init_db()
+init_group_db()

@@ -4,6 +4,7 @@
 """
 
 import os
+import functools
 import logging
 import re
 import tempfile
@@ -17,11 +18,19 @@ from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters
+    CallbackQueryHandler, ChatMemberHandler, ContextTypes, filters,
+    ApplicationHandlerStop
 )
 import registry
 from iiko_client import IikoClient
 import price_store
+import orders_intake
+import orders_routing
+import orders_template
+import users_db
+import work_orders
+import uccp_intake
+import uccp_orders
 
 _executor = ThreadPoolExecutor(max_workers=4)
 
@@ -58,6 +67,14 @@ IIKO_CHECK_TIME = os.getenv("IIKO_CHECK_TIME", "09:00")
 IIKO_CHAT_ID = os.getenv("IIKO_CHAT_ID")
 # Порог значимого изменения цены (%). Меньшие колебания игнорируются как шум.
 IIKO_MIN_PCT = float(os.getenv("IIKO_MIN_PCT", "1"))
+
+# Кому слать отчёты по группам (по умолчанию — тот же chat, что и iiko-уведомления)
+REPORT_CHAT_ID = os.getenv("REPORT_CHAT_ID", IIKO_CHAT_ID)
+# Время ежедневного отчёта по группам
+GROUP_REPORT_TIME = os.getenv("GROUP_REPORT_TIME", "20:00")
+
+# Главные администраторы (полный доступ). telegram_id через запятую.
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", REPORT_CHAT_ID or "").replace(" ", "").split(",") if x.strip().isdigit()}
 
 # Настраиваемый отчёт «Ликвидность» (сохранён в iiko). Рассылается по расписанию.
 IIKO_LIQUIDITY_REPORT = os.getenv("IIKO_LIQUIDITY_REPORT", "Отчот ликвидность Чамшед Гуляев")
@@ -486,23 +503,197 @@ async def incoming_changes_command(update: Update, context: ContextTypes.DEFAULT
 
 # ─── Обработчики ────────────────────────────────────────────────────────────
 
+# ─── Доступ: идентификация, роли, права ──────────────────────────────────────
+
+ADMIN_MENU = [
+    [InlineKeyboardButton("📋 Новая задача", callback_data="new_task")],
+    [InlineKeyboardButton("📊 Мои задачи", callback_data="list_tasks"),
+     InlineKeyboardButton("📈 Отчёт", callback_data="report")],
+    [InlineKeyboardButton("📂 Реестр документов", callback_data="docs_recent"),
+     InlineKeyboardButton("📥 Выгрузить Excel", callback_data="export_docs")],
+    [InlineKeyboardButton("👥 Пользователи", callback_data="usr:list")],
+]
+
+EMPLOYEE_MENU = [
+    [InlineKeyboardButton("🔧 Оставить заявку на ремонт", callback_data="emp:repair")],
+    [InlineKeyboardButton("📋 Заявка для УЦЦП", callback_data="emp:uccp")],
+]
+
+UCCP_TASK_TEMPLATE = uccp_intake.TEMPLATE
+
+REPAIR_HINT = (
+    "🔧 *Заявка на ремонт*\n\nСкопируйте и заполните 👇\n"
+    "```\nЗАЯВКА\nТочка:\nПроблема:\nПриоритет: высокий / средний / низкий\nСрок:\n```\n"
+    "Отправьте её в рабочую группу вашего направления — бот определит "
+    "(сантехника / электрика / оборудование / IT / кофемашина) и передаст исполнителю.\n"
+    "Фото/видео — по желанию."
+)
+
+
+def _tg_user(update):
+    return update.effective_user
+
+
+def _current(update):
+    """Возвращает запись пользователя (может быть None)."""
+    tg = _tg_user(update)
+    return users_db.get_user(tg.id) if tg else None
+
+
+async def _reply(update, text, **kw):
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.message.reply_text(text, **kw)
+    elif update.message:
+        await update.message.reply_text(text, **kw)
+
+
+async def _reply_denied(update, user):
+    if user is None or user.get("status") == users_db.ST_PENDING:
+        text = users_db.PENDING_MESSAGE
+    elif user.get("status") == users_db.ST_BLOCKED:
+        text = users_db.BLOCKED_MESSAGE
+    else:
+        text = users_db.DENIED_MESSAGE
+    await _reply(update, text)
+
+
+async def notify_admins_new_user(context, user):
+    """Сообщает администраторам о новом пользователе с кнопками подтверждения."""
+    uid = user["telegram_id"]
+    # кнопки строятся из списка назначаемых ролей — по две в ряд
+    icons = {"employee": "👤", "manager": "🏪", "plumbing": "🚿", "equipment": "🔧",
+             "electric": "⚡", "it": "💻", "coffee": "☕", "admin": "👑"}
+    rows, row = [], []
+    for r in users_db.ASSIGNABLE_ROLES:
+        row.append(InlineKeyboardButton(
+            f"{icons.get(r, '•')} {users_db.ROLE_NAMES[r].split(' (')[0]}",
+            callback_data=f"usr:ok:{uid}:{r}"))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("⛔ Отклонить", callback_data=f"usr:block:{uid}")])
+    kb = InlineKeyboardMarkup(rows)
+    uname = f" (@{user['username']})" if user.get("username") else ""
+    text = (f"🆕 *Новый пользователь ожидает подтверждения*\n"
+            f"{user.get('full_name') or '—'}{uname}\nID: `{uid}`\n\nНазначьте роль:")
+    for aid in ADMIN_IDS:
+        try:
+            await context.bot.send_message(chat_id=aid, text=text,
+                                           reply_markup=kb, parse_mode="Markdown")
+        except Exception as e:
+            logger.error(f"Не удалось уведомить админа {aid}: {e}")
+
+
+def guard(feature):
+    """Обёртка: пускает к функции только пользователей с нужным правом."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(update, context):
+            tg = _tg_user(update)
+            user = users_db.get_user(tg.id) if tg else None
+            if user is None and tg:
+                user = users_db.register_pending(tg.id, tg.full_name, tg.username or "")
+                await notify_admins_new_user(context, user)
+            if users_db.can(user, feature):
+                return await fn(update, context)
+            await _reply_denied(update, user)
+        return wrapper
+    return deco
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [
-        [InlineKeyboardButton("📋 Новая задача", callback_data="new_task")],
-        [InlineKeyboardButton("📊 Мои задачи", callback_data="list_tasks"),
-         InlineKeyboardButton("📈 Отчёт", callback_data="report")],
-        [InlineKeyboardButton("📂 Реестр документов", callback_data="docs_recent"),
-         InlineKeyboardButton("📥 Выгрузить Excel", callback_data="export_docs")],
-    ]
-    await update.message.reply_text(
-        "👋 *Агент УЦЦП* — Хрокой Душанбе\n\n"
-        "Управляю задачами по направлениям:\n"
-        "📦 Закупки · 🏭 Склад · 🚚 Логистика\n"
-        "🏪 Франчайзинг · 💰 Себестоимость · 🏗 Открытие точек\n\n"
-        "Выберите действие 👇",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="Markdown"
-    )
+    """Идентификация и меню по роли."""
+    tg = _tg_user(update)
+    user = users_db.get_user(tg.id) if tg else None
+
+    if user is None:
+        user = users_db.register_pending(tg.id, tg.full_name, tg.username or "")
+        await notify_admins_new_user(context, user)
+        await update.message.reply_text(
+            f"👋 Здравствуйте, {tg.full_name}!\n\n" + users_db.PENDING_MESSAGE +
+            f"\n\nВаш ID: `{tg.id}`", parse_mode="Markdown")
+        return
+
+    if user["status"] == users_db.ST_BLOCKED:
+        await update.message.reply_text(users_db.BLOCKED_MESSAGE); return
+    if user["status"] != users_db.ST_APPROVED:
+        await update.message.reply_text(users_db.PENDING_MESSAGE); return
+
+    if users_db.is_admin(user):
+        await update.message.reply_text(
+            "👋 *Агент УЦЦП* — Хрокой Душанбе\n\nРежим: администратор (полный доступ)\n\n"
+            "Выберите действие 👇",
+            reply_markup=InlineKeyboardMarkup(ADMIN_MENU), parse_mode="Markdown")
+    else:
+        menu = [row[:] for row in EMPLOYEE_MENU]
+        if users_db.is_executor(user):
+            menu.insert(0, [InlineKeyboardButton("📌 Мои заявки",
+                                                 callback_data="emp:myorders")])
+        role_line = users_db.ROLE_NAMES.get(user.get("role"), "")
+        await update.message.reply_text(
+            f"👋 Здравствуйте, {user.get('full_name') or ''}!\n"
+            f"Должность: {role_line}\n\nВам доступно 👇",
+            reply_markup=InlineKeyboardMarkup(menu), parse_mode="Markdown")
+
+
+async def user_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки управления пользователями (только администратор)."""
+    q = update.callback_query
+    await q.answer()
+    admin = _current(update)
+    if not users_db.is_admin(admin):
+        await q.message.reply_text(users_db.DENIED_MESSAGE); return
+
+    parts = q.data.split(":")
+    action = parts[1]
+
+    if action == "list":
+        users = users_db.list_users()
+        if not users:
+            await q.message.reply_text("Пользователей пока нет."); return
+        lines = ["👥 *Пользователи бота:*", ""]
+        for u in users:
+            role = users_db.ROLE_NAMES.get(u.get("role") or "", "—")
+            uname = f" @{u['username']}" if u.get("username") else ""
+            lines.append(f"{users_db.STATUS_NAMES.get(u['status'], u['status'])} "
+                         f"{u.get('full_name') or '—'}{uname}\n   `{u['telegram_id']}` · {role}")
+        await q.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        return
+
+    uid = int(parts[2])
+    if action == "ok":
+        role = parts[3]
+        users_db.approve(uid, role, by=admin["telegram_id"])
+        await q.message.reply_text(f"✅ Пользователь `{uid}` подтверждён как "
+                                   f"«{users_db.ROLE_NAMES[role]}».", parse_mode="Markdown")
+        try:
+            menu = ADMIN_MENU if role == users_db.ROLE_ADMIN else EMPLOYEE_MENU
+            await context.bot.send_message(
+                chat_id=uid, text="✅ Ваш доступ подтверждён. Выберите действие 👇",
+                reply_markup=InlineKeyboardMarkup(menu))
+        except Exception as e:
+            logger.error(f"Не удалось уведомить пользователя {uid}: {e}")
+    elif action == "block":
+        users_db.block(uid)
+        await q.message.reply_text(f"⛔ Пользователю `{uid}` отказано в доступе.",
+                                   parse_mode="Markdown")
+
+
+async def employee_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Две функции обычного сотрудника."""
+    q = update.callback_query
+    await q.answer()
+    user = _current(update)
+    if q.data == "emp:repair":
+        if not users_db.can(user, users_db.F_REPAIR):
+            await q.message.reply_text(users_db.DENIED_MESSAGE); return
+        await q.message.reply_text(REPAIR_HINT, parse_mode="Markdown")
+    elif q.data == "emp:uccp":
+        if not users_db.can(user, users_db.F_UCCP):
+            await q.message.reply_text(users_db.DENIED_MESSAGE); return
+        await q.message.reply_text(UCCP_TASK_TEMPLATE, parse_mode="Markdown")
 
 
 async def send_template(update_or_query, context, is_callback=False):
@@ -686,127 +877,129 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ─── Реестр документов ───────────────────────────────────────────────────────
 
+def _sanitize_name(text: str) -> str:
+    """Очищает подпись для использования в имени файла."""
+    text = re.sub(r"[\\/:*?\"<>|\n\r\t]", " ", text).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text[:80]
+
+
+def _image_to_pdf(img_path: str, pdf_path: str):
+    """Конвертирует изображение в PDF (одна страница)."""
+    from PIL import Image
+    img = Image.open(img_path)
+    # PDF не поддерживает альфа-канал/палитру — приводим к RGB
+    if img.mode in ("RGBA", "P", "LA"):
+        img = img.convert("RGB")
+    img.save(pdf_path, "PDF", resolution=100.0)
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Принимает фото/документ и спрашивает категорию перед загрузкой."""
+    """Фото → PDF → загрузка во все три папки Google Drive."""
     user = update.effective_user
     msg = update.message
 
     # Определяем тип файла
     if msg.photo:
-        ext = "jpg"
         file_id = msg.photo[-1].file_id
-        mimetype = "image/jpeg"
+        src_ext = "jpg"
+        is_image = True
+        already_pdf = False
     elif msg.document:
-        ext = (msg.document.file_name or "file").split(".")[-1]
+        fname = (msg.document.file_name or "file")
+        src_ext = fname.split(".")[-1].lower()
         file_id = msg.document.file_id
-        mimetype = msg.document.mime_type or "application/octet-stream"
+        mt = (msg.document.mime_type or "").lower()
+        is_image = mt.startswith("image/") or src_ext in ("jpg", "jpeg", "png", "webp", "bmp", "tiff")
+        already_pdf = (mt == "application/pdf") or src_ext == "pdf"
     else:
         await msg.reply_text("❌ Поддерживаются только фото и документы.")
         return
 
-    # Запоминаем файл до выбора категории
-    _pending_photos[user.id] = {
-        "file_id": file_id,
-        "ext": ext,
-        "mimetype": mimetype,
-        "caption": msg.caption or "",
-    }
-
-    keyboard = [
-        [InlineKeyboardButton(label, callback_data=f"cat_{code}")]
-        for code, (label, _) in DOC_CATEGORIES.items()
-    ]
-
-    await msg.reply_text(
-        "📎 *Документ получен.*\n\nВыберите направление, к которому он относится 👇",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="Markdown"
-    )
-
-
-async def handle_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """После выбора категории — загружает файл в соответствующую папку Drive."""
-    query = update.callback_query
-    await query.answer()
-    user = query.from_user
-
-    code = query.data.replace("cat_", "")
-    if code not in DOC_CATEGORIES:
-        await query.edit_message_text("❌ Неизвестная категория.")
+    if not is_image and not already_pdf:
+        await msg.reply_text("⚠️ Пришлите фото или PDF — другие форматы пока не конвертирую.")
         return
 
-    label, folder_name = DOC_CATEGORIES[code]
+    status = await msg.reply_text("⏳ Обрабатываю и конвертирую в PDF...")
 
-    pending = _pending_photos.get(user.id)
-    if not pending:
-        await query.edit_message_text(
-            "⚠️ Файл не найден — отправьте документ заново."
-        )
-        return
-
-    ext = pending["ext"]
-    mimetype = pending["mimetype"]
-    caption = pending["caption"]
-
+    tmp_src = tmp_pdf = None
     try:
-        await query.edit_message_text(f"⏳ Загружаю в «{label}»...")
+        # Получаем файл из Telegram
+        file_obj = await context.bot.get_file(file_id, read_timeout=60, connect_timeout=30)
 
-        # Получаем файл из Telegram по file_id
-        file_obj = await context.bot.get_file(pending["file_id"], read_timeout=60, connect_timeout=30)
-
-        # Генерируем номер документа
+        # Номер и имя документа
         doc_number = registry.next_doc_number()
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{doc_number}_{timestamp}.{ext}"
+        caption = (msg.caption or "").strip()
+        if caption:
+            filename = f"{doc_number}_{_sanitize_name(caption)}.pdf"
+        else:
+            filename = f"{doc_number}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
 
-        # Скачиваем во временный файл
-        with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tmp:
-            tmp_path = tmp.name
-        await file_obj.download_to_drive(tmp_path, read_timeout=120, connect_timeout=30)
+        # Скачиваем исходник
+        with tempfile.NamedTemporaryFile(suffix=f".{src_ext}", delete=False) as t:
+            tmp_src = t.name
+        await file_obj.download_to_drive(tmp_src, read_timeout=120, connect_timeout=30)
 
-        # Загружаем в папку категории (фоновый поток)
+        # Конвертируем в PDF (если уже PDF — берём как есть)
+        if already_pdf:
+            tmp_pdf = tmp_src
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as t:
+                tmp_pdf = t.name
+            _image_to_pdf(tmp_src, tmp_pdf)
+
+        await status.edit_text("⏳ Загружаю PDF в 3 папки Google Drive...")
+
+        # Загружаем во все три папки
         from gdrive import upload_file
         loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            _executor, upload_file, tmp_path, filename, mimetype, folder_name
-        )
-        os.unlink(tmp_path)
+        links = {}
+        first_result = None
+        for _code, (label, folder_name) in DOC_CATEGORIES.items():
+            res = await loop.run_in_executor(
+                _executor, upload_file, tmp_pdf, filename, "application/pdf", folder_name
+            )
+            links[label] = res["url"]
+            if first_result is None:
+                first_result = res
 
-        # Сохраняем в реестр с категорией
+        # Регистрируем в реестре (один раз)
         full_name = f"{user.first_name or ''} {user.last_name or ''}".strip()
         registry.save_document(
             doc_number=doc_number,
             filename=filename,
-            drive_id=result["id"],
-            drive_url=result["url"],
+            drive_id=first_result["id"],
+            drive_url=first_result["url"],
             user_id=user.id,
             username=user.username or "",
             full_name=full_name,
-            category=label,
+            category="Все папки (Письма/Договоры/Авансовые)",
         )
 
-        _pending_photos.pop(user.id, None)
+        # Кнопки-ссылки на каждую папку
+        keyboard = [[InlineKeyboardButton(f"📂 {label}", url=url)] for label, url in links.items()]
 
-        keyboard = [
-            [InlineKeyboardButton("📂 Открыть в Drive", url=result["url"])],
-            [InlineKeyboardButton("📋 Реестр", callback_data="docs_recent")]
-        ]
-
-        await query.edit_message_text(
-            f"✅ *Документ загружен*\n\n"
-            f"🗂 Направление: {label}\n"
+        await status.edit_text(
+            f"✅ *PDF создан и загружен во все 3 папки*\n\n"
             f"📄 Номер: `{doc_number}`\n"
-            f"📅 Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n"
-            f"👤 Кто: {full_name or user.username or str(user.id)}\n"
             f"📎 Файл: {filename}\n"
+            f"📅 {datetime.now().strftime('%d.%m.%Y %H:%M')}\n"
+            f"👤 {full_name or user.username or str(user.id)}\n"
             + (f"💬 {caption}\n" if caption else ""),
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown"
         )
 
     except Exception as e:
-        logger.error(f"Ошибка регистрации документа: {e}")
-        await query.edit_message_text(f"❌ Ошибка: {e}")
+        logger.error(f"Ошибка обработки документа: {e}")
+        await status.edit_text(f"❌ Ошибка: {e}")
+    finally:
+        for p in (tmp_src, tmp_pdf):
+            if p and os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 async def docs_search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -930,6 +1123,83 @@ async def docs_recent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_recent_docs(update.message)
 
 
+# ─── Анализ рабочих групп ────────────────────────────────────────────────────
+
+async def log_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сохраняет каждое текстовое сообщение из группы для последующего анализа."""
+    msg = update.message
+    if not msg or not msg.text:
+        return
+    user = msg.from_user
+    name = ""
+    if user:
+        name = f"{user.first_name or ''} {user.last_name or ''}".strip() or (user.username or str(user.id))
+    try:
+        registry.log_group_message(
+            chat_id=msg.chat_id,
+            chat_title=msg.chat.title or "",
+            msg_id=msg.message_id,
+            user_id=user.id if user else 0,
+            user_name=name,
+            text=msg.text,
+        )
+    except Exception as e:
+        logger.error(f"Ошибка сохранения сообщения группы: {e}")
+
+
+async def _build_and_send_report(context, chat_id, chat_title, day, target_chat):
+    """Анализирует день группы и шлёт отчёт в target_chat."""
+    from chat_analyzer import analyze_messages
+    msgs = registry.get_group_messages(chat_id, day)
+    loop = asyncio.get_event_loop()
+    report = await loop.run_in_executor(_executor, analyze_messages, msgs, chat_title, day)
+    header = f"📋 *Отчёт по чату «{chat_title}»* за {day}\n_Сообщений: {len(msgs)}_\n\n"
+    text = header + report
+    # Разбиваем под лимит Telegram (4096)
+    for i in range(0, len(text), 3900):
+        await context.bot.send_message(chat_id=target_chat, text=text[i:i+3900], parse_mode="Markdown")
+
+
+async def svodka_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/svodka — отчёт по переписке. В группе: по этой группе. В личке: по всем группам за сегодня."""
+    from datetime import date as _date
+    day = _date.today().isoformat()
+    chat = update.effective_chat
+
+    if chat.type in ("group", "supergroup"):
+        await update.message.reply_text("⏳ Анализирую переписку за сегодня...")
+        await _build_and_send_report(context, chat.id, chat.title or "Группа", day, update.effective_chat.id)
+    else:
+        groups = registry.list_active_groups(day)
+        if not groups:
+            await update.message.reply_text("📭 Сегодня в подключённых группах сообщений не было.")
+            return
+        await update.message.reply_text(f"⏳ Собираю отчёты по {len(groups)} группам за сегодня...")
+        for g in groups:
+            await _build_and_send_report(context, g["chat_id"], g["chat_title"] or "Группа", day, chat.id)
+
+
+async def group_report_scheduled(context: ContextTypes.DEFAULT_TYPE):
+    """Ежедневный отчёт по всем активным группам — в личку руководителю."""
+    if not REPORT_CHAT_ID:
+        return
+    from datetime import date as _date
+    day = _date.today().isoformat()
+    groups = registry.list_active_groups(day)
+    if not groups:
+        return
+    await context.bot.send_message(
+        chat_id=int(REPORT_CHAT_ID),
+        text=f"🌙 *Ежедневная сводка по группам* — {day}\nАктивных чатов: {len(groups)}",
+        parse_mode="Markdown"
+    )
+    for g in groups:
+        try:
+            await _build_and_send_report(context, g["chat_id"], g["chat_title"] or "Группа", day, int(REPORT_CHAT_ID))
+        except Exception as e:
+            logger.error(f"Ошибка отчёта по группе {g['chat_id']}: {e}")
+
+
 # ─── Health check сервер ─────────────────────────────────────────────────────
 
 _bot_healthy = False
@@ -959,9 +1229,358 @@ def start_health_server():
     server.serve_forever()
 
 
+# ─── Заявки: назначение исполнителю и жизненный цикл ─────────────────────────
+
+_pending_propose = {}   # telegram_id → order_id (ждём предложенный срок)
+_pending_done = {}      # telegram_id → {order_id, step, cost}
+
+
+def _order_card(o) -> str:
+    lines = [f"🆕 *НОВАЯ ЗАЯВКА* №{o['number']}"]
+    if o.get("executor_name"):
+        lines.append(f"{o['executor_name']}, вам назначена новая задача.")
+    lines += ["",
+              f"*Задача:* {o.get('problem') or '—'}",
+              f"*Точка:* {o.get('point') or '—'}",
+              f"*Срок:* {o.get('deadline_text') or '—'}",
+              f"*Приоритет:* {o.get('priority') or '—'}",
+              f"*Поставил:* {o.get('author_name') or '—'}"]
+    return "\n".join(lines)
+
+
+def _order_kb(oid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Принять заявку", callback_data=f"ord:accept:{oid}")],
+        [InlineKeyboardButton("🕒 Предложить другой срок", callback_data=f"ord:propose:{oid}")],
+    ])
+
+
+async def notify_executor(context, o) -> bool:
+    if not o.get("executor_tg"):
+        return False
+    try:
+        await context.bot.send_message(chat_id=o["executor_tg"], text=_order_card(o),
+                                       reply_markup=_order_kb(o["id"]), parse_mode="Markdown")
+        return True
+    except Exception as e:
+        logger.error(f"Заявка №{o['number']}: не доставлена исполнителю {o['executor_tg']}: {e}")
+        return False
+
+
+async def _say(context, chat_id, text):
+    if not chat_id:
+        return
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text)
+    except Exception as e:
+        logger.error(f"Не удалось написать в {chat_id}: {e}")
+
+
+async def order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки исполнителя: принять / предложить срок / выполнено."""
+    q = update.callback_query
+    await q.answer()
+    _, action, oid = q.data.split(":")
+    oid = int(oid)
+    o = work_orders.get(oid)
+    if not o:
+        await q.message.reply_text("Заявка не найдена."); return
+    tg = update.effective_user
+    if o.get("executor_tg") and tg.id != o["executor_tg"] and tg.id not in ADMIN_IDS:
+        await q.message.reply_text(users_db.DENIED_MESSAGE); return
+
+    if action == "accept":
+        work_orders.set_status(oid, work_orders.ST_ACCEPTED, tg.id, tg.full_name)
+        await q.message.reply_text(
+            f"✅ Заявка №{o['number']} принята.\nСрок: {o.get('deadline_text') or '—'}",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🏁 Выполнено", callback_data=f"ord:done:{oid}")]]))
+        await _say(context, o.get("author_tg"),
+                   f"🤝 Ваша заявка №{o['number']} принята исполнителем {tg.full_name}.\n"
+                   f"Срок выполнения: {o.get('deadline_text') or '—'}")
+        await _say(context, o.get("group_chat_id"),
+                   f"🤝 Заявка №{o['number']} принята исполнителем {tg.full_name}. "
+                   f"Срок выполнения: {o.get('deadline_text') or '—'}.")
+
+    elif action == "propose":
+        _pending_propose[tg.id] = oid
+        await q.message.reply_text(
+            f"🕒 Напишите предлагаемый срок по заявке №{o['number']} одним сообщением.\n"
+            "Например: «10.09.2026 до 12:00»")
+
+    elif action == "done":
+        _pending_done[tg.id] = {"order_id": oid, "step": "cost"}
+        await q.message.reply_text(
+            f"🏁 Заявка №{o['number']}.\nУкажите *стоимость работы* в TJS (числом).",
+            parse_mode="Markdown")
+
+
+async def executor_text_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Ответы исполнителя в личке: предложенный срок, стоимость, комментарий."""
+    tg = update.effective_user
+    msg = update.message
+    if not tg or not msg or not msg.text:
+        return False
+    uid = tg.id
+
+    if uid in _pending_propose:
+        oid = _pending_propose.pop(uid)
+        o = work_orders.get(oid)
+        proposed = msg.text.strip()
+        work_orders.update(oid, proposed_deadline=proposed)
+        await msg.reply_text(f"🕒 Предложение по заявке №{o['number']} отправлено: {proposed}")
+        await _say(context, o.get("author_tg"),
+                   f"🕒 Исполнитель {tg.full_name} предлагает другой срок "
+                   f"по заявке №{o['number']}: {proposed}")
+        await _say(context, o.get("group_chat_id"),
+                   f"🕒 По заявке №{o['number']} исполнитель {tg.full_name} "
+                   f"предлагает срок: {proposed}")
+        return True
+
+    if uid in _pending_done:
+        st = _pending_done[uid]
+        o = work_orders.get(st["order_id"])
+        if st["step"] == "cost":
+            m = re.search(r"[\d]+(?:[.,][\d]+)?", msg.text.replace(" ", ""))
+            if not m:
+                await msg.reply_text("Введите стоимость числом, например: 150")
+                return True
+            st["cost"] = float(m.group(0).replace(",", "."))
+            st["step"] = "comment"
+            await msg.reply_text("💬 Теперь короткий комментарий: что было сделано.")
+            return True
+        if st["step"] == "comment":
+            _pending_done.pop(uid, None)
+            work_orders.update(o["id"], cost=st["cost"], comment=msg.text.strip())
+            work_orders.set_status(o["id"], work_orders.ST_DONE, uid, tg.full_name)
+            summary = (f"✅ *Заявка №{o['number']} выполнена*\n"
+                       f"🏢 Точка: {o.get('point') or '—'}\n"
+                       f"🛠 Работа: {o.get('problem') or '—'}\n"
+                       f"👷 Исполнитель: {tg.full_name}\n"
+                       f"💰 Стоимость: {st['cost']:.0f} TJS\n"
+                       f"💬 {msg.text.strip()}")
+            await msg.reply_text(summary, parse_mode="Markdown")
+            await _say(context, o.get("group_chat_id"), summary.replace("*", ""))
+            await _say(context, o.get("author_tg"),
+                       f"✅ Ваша заявка №{o['number']} выполнена. "
+                       f"Стоимость: {st['cost']:.0f} TJS. {msg.text.strip()}")
+            return True
+    return False
+
+
+async def uccp_text_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Принимает заявку для УЦЦП из личных сообщений: проверяет 3 обязательных поля."""
+    msg = update.message
+    tg = update.effective_user
+    if not msg or not msg.text or not tg:
+        return False
+    if not uccp_intake.is_uccp(msg.text):
+        return False
+
+    user = users_db.get_user(tg.id)
+    if not users_db.can(user, users_db.F_UCCP):
+        await msg.reply_text(users_db.PENDING_MESSAGE if not user or
+                             user.get("status") == users_db.ST_PENDING
+                             else users_db.DENIED_MESSAGE)
+        return True
+
+    fields = uccp_intake.parse(msg.text)
+    missing = uccp_intake.missing_fields(fields)
+    if missing:
+        await msg.reply_text(uccp_intake.format_incomplete(missing), parse_mode="Markdown")
+        return True
+
+    # «Кто оставил» — из верифицированного профиля, а не из текста
+    author = user.get("full_name") or tg.full_name
+    o = uccp_orders.create(fields["task"], fields["point"], fields["deadline"],
+                           tg.id, author)
+    await msg.reply_text(uccp_intake.format_accepted(o), parse_mode="Markdown")
+
+    for aid in ADMIN_IDS:
+        await _say(context, aid,
+                   f"📥 Новая заявка для УЦЦП №{o['number']}\n"
+                   f"📝 {o['task']}\n🏢 {o['point']}\n🗓 {o['deadline_text']}\n"
+                   f"👤 Оставил: {o['author_name']}")
+    return True
+
+
+async def executor_text_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await executor_text_flow(update, context):
+        raise ApplicationHandlerStop
+    if await uccp_text_flow(update, context):
+        raise ApplicationHandlerStop
+
+
+async def my_orders_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Мои заявки» — список открытых заявок исполнителя."""
+    q = update.callback_query
+    await q.answer()
+    tg = update.effective_user
+    orders = work_orders.list_for_executor(tg.id, only_open=True)
+    if not orders:
+        await q.message.reply_text("📭 Открытых заявок нет."); return
+    for o in orders[:10]:
+        em = work_orders.STATUS_EMOJI.get(o["status"], "•")
+        text = (f"{em} *№{o['number']}* — {o['status']}\n"
+                f"🛠 {o.get('problem') or '—'}\n🏢 {o.get('point') or '—'}\n"
+                f"🗓 {o.get('deadline_text') or '—'}")
+        kb = [[InlineKeyboardButton("🏁 Выполнено", callback_data=f"ord:done:{o['id']}")]]
+        if o["status"] == work_orders.ST_NEW:
+            kb.insert(0, [InlineKeyboardButton("✅ Принять", callback_data=f"ord:accept:{o['id']}")])
+        await q.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+
+
+async def order_deadline_job(context: ContextTypes.DEFAULT_TYPE):
+    """Напоминает исполнителю о приближении срока и фиксирует просрочку."""
+    try:
+        for o in work_orders.due_for_reminder(within_hours=3):
+            await _say(context, o["executor_tg"],
+                       f"⏳ Напоминание: заявка №{o['number']} — срок {o.get('deadline_text') or '—'}.\n"
+                       f"🛠 {o.get('problem') or '—'} · 🏢 {o.get('point') or '—'}")
+            work_orders.update(o["id"], reminded_at=work_orders.now())
+
+        for o in work_orders.newly_overdue():
+            work_orders.set_status(o["id"], work_orders.ST_OVERDUE, note="просрочка по сроку")
+            work_orders.update(o["id"], overdue_notified=1)
+            txt = (f"⏰ *ПРОСРОЧЕНА* заявка №{o['number']}\n"
+                   f"🛠 {o.get('problem') or '—'}\n🏢 {o.get('point') or '—'}\n"
+                   f"🗓 Срок был: {o.get('deadline_text') or '—'}\n"
+                   f"👷 Исполнитель: {o.get('executor_name') or '—'}")
+            await _say(context, o.get("executor_tg"), txt.replace("*", ""))
+            await _say(context, o.get("group_chat_id"), txt.replace("*", ""))
+            for aid in ADMIN_IDS:
+                await _say(context, aid, txt.replace("*", ""))
+    except Exception as e:
+        logger.error(f"Контроль сроков заявок: {e}")
+
+
+# ─── Проверка заявок в группе ────────────────────────────────────────────────
+
+async def zayavka_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Если сообщение оформлено как «Заявка…», проверяет обязательные поля.
+    При нехватке данных — просит дополнить прямо в группе."""
+    msg = update.message
+    if not msg:
+        return
+    text = msg.text or msg.caption or ""
+    if not orders_intake.is_zayavka(text):
+        return
+    fields = orders_intake.parse_zayavka(text)
+    has_photo = bool(msg.photo)
+    missing = orders_intake.missing_fields(fields, has_photo)
+    try:
+        # 1) Неполная заявка — сразу просим дополнить
+        if missing:
+            await msg.reply_text(orders_intake.format_incomplete(missing), parse_mode="Markdown")
+            return
+
+        # 2) Определяем направление по описанию и куда попала заявка
+        problem_text = f"{fields.get('description','')} {fields.get('point','')}"
+        need = orders_routing.classify_problem(problem_text)
+        here_dir, here_brand = orders_routing.group_direction(msg.chat.title or "")
+        brand = orders_routing.detect_brand(fields.get("point", "")) or (
+            here_brand if here_brand != "any" else None)
+
+        # 3) Заявка не в ту группу — подсказываем адрес
+        if need and here_dir and need != here_dir:
+            target = orders_routing.expected_group(need, brand)
+            await msg.reply_text(
+                f"↪️ *Заявка не в эту группу.*\n"
+                f"Похоже, это «{orders_routing.direction_name(need)}».\n"
+                f"Пожалуйста, направьте её в группу «{target}».\n"
+                f"Исполнитель: {orders_routing.executor_line(need)}",
+                parse_mode="Markdown",
+            )
+            return
+
+        # 4) Всё верно — регистрируем заявку и передаём исполнителю в личку
+        assigned = need or here_dir
+        author = msg.from_user
+        execs = users_db.executors_for_direction(assigned) if assigned else []
+        ex = execs[0] if execs else None
+        o = work_orders.create(
+            direction=assigned,
+            point=fields.get("point"),
+            problem=fields.get("description"),
+            priority=fields.get("priority", orders_intake.PRIORITY_DEFAULT),
+            deadline_text=fields.get("deadline"),
+            group_chat_id=msg.chat_id,
+            group_msg_id=msg.message_id,
+            author_tg=author.id if author else None,
+            author_name=(author.full_name if author else ""),
+            executor_tg=ex["telegram_id"] if ex else None,
+            executor_name=(ex.get("full_name") if ex else None),
+        )
+        extra = ""
+        if assigned:
+            extra += f"\n🧭 Направление: {orders_routing.direction_name(assigned)}"
+        if ex:
+            delivered = await notify_executor(context, o)
+            extra += f"\n👷 Исполнитель: {ex.get('full_name')}"
+            extra += ("\n📨 Уведомление отправлено исполнителю."
+                      if delivered else "\n⚠️ Не удалось доставить уведомление исполнителю.")
+        elif assigned:
+            extra += f"\n👷 Исполнитель: {orders_routing.executor_line(assigned)}"
+            extra += "\n⚠️ Исполнитель ещё не зарегистрирован в боте (нужен /start и роль)."
+        await msg.reply_text(
+            orders_intake.format_accepted(fields, number=o["number"]) + extra,
+            parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"Ошибка обработки заявки: {e}")
+
+
+# ─── Единый шаблон заявки в группах ──────────────────────────────────────────
+
+def _is_admin(uid) -> bool:
+    return uid in ADMIN_IDS
+
+
+async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """При добавлении бота в группу публикует шаблон оформления заявки."""
+    upd = update.my_chat_member
+    if not upd or upd.chat.type not in ("group", "supergroup"):
+        return
+    if upd.new_chat_member.status not in ("member", "administrator"):
+        return
+    try:
+        await context.bot.send_message(chat_id=upd.chat.id,
+                                       text=orders_template.TEMPLATE_MESSAGE,
+                                       parse_mode="Markdown")
+        logger.info(f"Шаблон заявки отправлен в группу «{upd.chat.title}»")
+    except Exception as e:
+        logger.error(f"Не удалось отправить шаблон в {upd.chat.id}: {e}")
+
+
+async def shablon_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/shablon — разослать шаблон во все известные группы (только админ)."""
+    uid = update.effective_user.id if update.effective_user else 0
+    if not _is_admin(uid):
+        await update.message.reply_text("⛔ Команда доступна только администратору.")
+        return
+    groups = orders_template.known_groups()
+    if not groups:
+        await update.message.reply_text("Пока нет известных групп.")
+        return
+    ok = fail = 0
+    for chat_id, title in groups:
+        try:
+            await context.bot.send_message(chat_id=chat_id,
+                                           text=orders_template.TEMPLATE_MESSAGE,
+                                           parse_mode="Markdown")
+            ok += 1
+        except Exception as e:
+            fail += 1
+            logger.error(f"Шаблон в «{title}»: {e}")
+    await update.message.reply_text(f"✅ Шаблон отправлен в {ok} групп(ы). Ошибок: {fail}")
+
+
 # ─── Запуск ──────────────────────────────────────────────────────────────────
 
 def main():
+    users_db.init_db(ADMIN_IDS)
+    work_orders.init_db()
+    uccp_orders.init_db()
+
     app = (
         ApplicationBuilder()
         .token(TELEGRAM_TOKEN)
@@ -973,22 +1592,53 @@ def main():
         .build()
     )
 
+    # /start открыт всем (там же идёт идентификация), остальное — по правам
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("new", new_task_command))
-    app.add_handler(CommandHandler("tasks", list_tasks_cmd))
-    app.add_handler(CommandHandler("report", report_cmd))
-    app.add_handler(CommandHandler("find", docs_search_cmd))
-    app.add_handler(CommandHandler("docs", docs_recent_cmd))
-    app.add_handler(CommandHandler("export", export_cmd))
-    app.add_handler(CommandHandler("iiko_check", iiko_check_command))
-    app.add_handler(CommandHandler("likvidnost", liquidity_command))
-    app.add_handler(CommandHandler("vhodnye", incoming_prices_command))
-    app.add_handler(CommandHandler("vhodnye_izm", incoming_changes_command))
-    app.add_handler(CallbackQueryHandler(handle_confirm, pattern="^confirm_"))
-    app.add_handler(CallbackQueryHandler(handle_category, pattern="^cat_"))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_photo))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CommandHandler("new", guard(users_db.F_UCCP)(new_task_command)))
+    app.add_handler(CommandHandler("tasks", guard(users_db.F_REPORTS)(list_tasks_cmd)))
+    app.add_handler(CommandHandler("report", guard(users_db.F_REPORTS)(report_cmd)))
+    app.add_handler(CommandHandler("find", guard(users_db.F_DOCS)(docs_search_cmd)))
+    app.add_handler(CommandHandler("docs", guard(users_db.F_DOCS)(docs_recent_cmd)))
+    app.add_handler(CommandHandler("export", guard(users_db.F_REPORTS)(export_cmd)))
+    app.add_handler(CommandHandler("iiko_check", guard(users_db.F_IIKO)(iiko_check_command)))
+    app.add_handler(CommandHandler("likvidnost", guard(users_db.F_IIKO)(liquidity_command)))
+    app.add_handler(CommandHandler("vhodnye", guard(users_db.F_IIKO)(incoming_prices_command)))
+    app.add_handler(CommandHandler("vhodnye_izm", guard(users_db.F_IIKO)(incoming_changes_command)))
+    app.add_handler(CommandHandler("svodka", guard(users_db.F_REPORTS)(svodka_command)))
+
+    # Управление пользователями и меню сотрудника
+    app.add_handler(CallbackQueryHandler(user_admin_callback, pattern="^usr:"))
+    app.add_handler(CallbackQueryHandler(my_orders_callback, pattern="^emp:myorders$"))
+    app.add_handler(CallbackQueryHandler(employee_callback, pattern="^emp:"))
+    app.add_handler(CallbackQueryHandler(order_callback, pattern="^ord:"))
+    app.add_handler(CallbackQueryHandler(guard(users_db.F_REPORTS)(handle_confirm), pattern="^confirm_"))
+    app.add_handler(CallbackQueryHandler(guard(users_db.F_REPORTS)(handle_callback)))
+
+    # Ответы исполнителя (срок/стоимость/комментарий) — перехватываем первыми
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+        executor_text_entry), group=-1)
+
+    # Личка: фото → PDF, текст → задачи (только для тех, кому это разрешено)
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & (filters.PHOTO | filters.Document.ALL),
+        guard(users_db.F_DOCS)(handle_photo)))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+        guard(users_db.F_UCCP)(handle_message)))
+
+    # Группы: сохраняем всю переписку для анализа
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, log_group_message))
+
+    # Группы: проверка заявок (шаблон «Заявка…») — текст и подписи к фото
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+        zayavka_watch), group=1)
+
+    # Шаблон заявки: при добавлении в группу и по команде админа
+    app.add_handler(CommandHandler("shablon", shablon_command))
+    app.add_handler(ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
 
     if IIKO_SERVER_URL:
         hour, minute = (int(p) for p in IIKO_CHECK_TIME.split(":"))
@@ -998,6 +1648,14 @@ def main():
         app.job_queue.run_daily(liquidity_report_scheduled, time=time(hour=lh, minute=lm))
 
         app.job_queue.run_daily(incoming_price_changes_scheduled, time=time(hour=hour, minute=minute))
+
+    # Контроль сроков заявок
+    app.job_queue.run_repeating(order_deadline_job, interval=900, first=60)
+
+    # Ежедневный отчёт по группам
+    if REPORT_CHAT_ID:
+        gh, gm = (int(p) for p in GROUP_REPORT_TIME.split(":"))
+        app.job_queue.run_daily(group_report_scheduled, time=time(hour=gh, minute=gm))
 
     # Запускаем health check в фоне
     threading.Thread(target=start_health_server, daemon=True).start()

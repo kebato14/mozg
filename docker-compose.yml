@@ -21,6 +21,13 @@ services:
       - GOOGLE_CREDENTIALS_B64=${GOOGLE_CREDENTIALS_B64}
       - GOOGLE_TOKEN_B64=${GOOGLE_TOKEN_B64}
 
+      # ── iikoRMS / iikoOffice (цены закупки) ───────────────
+      - IIKO_SERVER_URL=${IIKO_SERVER_URL}
+      - IIKO_LOGIN=${IIKO_LOGIN}
+      - IIKO_PASSWORD=${IIKO_PASSWORD}
+      - IIKO_CHECK_TIME=${IIKO_CHECK_TIME:-09:00}
+      - IIKO_CHAT_ID=${IIKO_CHAT_ID}
+
       # ── Данные и health check ─────────────────────────────
       - DATA_DIR=/app/data
       - HEALTH_PORT=8080
