@@ -75,7 +75,7 @@ SHIFT_BY_CASH_SESSION = "cash"    # смена = номер кассовой с�
 
 @dataclass
 class ShiftConfig:
-    mode: str = SHIFT_BY_HOURS
+    mode: str = SHIFT_BY_CASH_SESSION   # решение: считаем по кассовым сменам iiko
     # Для режима hours: границы (час начала смены). Смена 1: [s1_start, s2_start),
     # смена 2: [s2_start, day_end). Часы по локальному времени точки.
     shift1_start_hour: int = 8
