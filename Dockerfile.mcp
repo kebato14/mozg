@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements-mcp.txt .
+RUN pip install --no-cache-dir -r requirements-mcp.txt
+
+COPY iiko_client.py iiko_mcp.py ./
+
+ENV MCP_PORT=9000
+EXPOSE 9000
+
+CMD ["python", "-m", "uvicorn", "iiko_mcp:app", "--host", "0.0.0.0", "--port", "9000"]

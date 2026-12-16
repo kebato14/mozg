@@ -217,6 +217,96 @@ class IikoClient:
             })
         return rows
 
+    # ─── Справочник номенклатуры ─────────────────────────────────────────────
+
+    def search_products(self, query: str, limit: int = 50) -> list[dict]:
+        """
+        Поиск товаров по подстроке имени или кода/артикула.
+        Пустой query -> первые `limit` позиций.
+        Каждый элемент: {"id","name","num","code"}.
+        """
+        if not self._token:
+            self.authenticate()
+        root = ET.fromstring(self._get("products", {"key": self._token, "includeDeleted": "false"}))
+        q = (query or "").lower().strip()
+        out = []
+        for prod in root:
+            name = _ctext(prod, "name") or ""
+            num = _ctext(prod, "num") or ""
+            code = _ctext(prod, "code") or ""
+            if not q or q in name.lower() or q in num.lower() or q in code.lower():
+                out.append({
+                    "id": _ctext(prod, "id"),
+                    "name": name,
+                    "num": num,
+                    "code": code,
+                })
+                if len(out) >= limit:
+                    break
+        return out
+
+    # ─── Произвольный OLAP-отчёт (без сохранённого пресета) ───────────────────
+
+    def run_olap(
+        self,
+        report_type: str,
+        group_by_row_fields: list[str],
+        aggregate_fields: list[str],
+        date_from: str,
+        date_to: str,
+        group_by_col_fields: list[str] | None = None,
+        extra_filters: dict | None = None,
+        date_field: str | None = None,
+    ) -> list[dict]:
+        """
+        Выполняет OLAP-отчёт v2 с заданной структурой за период (включительно).
+        report_type: "SALES" | "TRANSACTIONS" | "DELIVERIES" ...
+        date_field: поле-фильтр по дате. По умолчанию:
+            SALES -> "OpenDate.Typed", иначе -> "DateTime.OperDayFilter".
+        date_from / date_to: "YYYY-MM-DD".
+        Возвращает список строк (как присылает iiko в поле "data").
+        """
+        if not self._token:
+            self.authenticate()
+        if date_field is None:
+            date_field = "OpenDate.Typed" if report_type.upper() == "SALES" else "DateTime.OperDayFilter"
+        hi = (_date.fromisoformat(date_to) + _timedelta(days=1)).isoformat()
+        filters = {
+            date_field: {
+                "filterType": "DateRange",
+                "from": f"{date_from}T00:00:00.000",
+                "to": f"{hi}T00:00:00.000",
+                "includeLow": True,
+                "includeHigh": False,
+                "periodType": "CUSTOM",
+            }
+        }
+        if extra_filters:
+            filters.update(extra_filters)
+        body = {
+            "reportType": report_type,
+            "buildSummary": False,
+            "groupByRowFields": group_by_row_fields,
+            "groupByColFields": group_by_col_fields or [],
+            "aggregateFields": aggregate_fields,
+            "filters": filters,
+        }
+        resp = requests.post(
+            f"{self.server_url}/resto/api/v2/reports/olap",
+            params={"key": self._token},
+            json=body,
+            timeout=120,
+        )
+        resp.raise_for_status()
+        return resp.json().get("data", [])
+
+    def list_presets(self) -> list[dict]:
+        """Список сохранённых OLAP-отчётов: [{"name","reportType"}]."""
+        if not self._token:
+            self.authenticate()
+        presets = json.loads(self._get("v2/reports/olap/presets", {"key": self._token}))
+        return [{"name": p.get("name"), "reportType": p.get("reportType")} for p in presets]
+
     # ─── Сохранённые «Настраиваемые отчёты» (OLAP-пресеты) ───────────────────
 
     def get_preset(self, name: str):

@@ -1,0 +1,6 @@
+# Зависимости iiko MCP-сервера (iiko_mcp.py)
+mcp>=1.9.0,<2
+starlette>=0.37.0
+uvicorn>=0.30.0
+requests==2.31.0
+python-dotenv==1.0.0
