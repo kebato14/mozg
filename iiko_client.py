@@ -300,6 +300,17 @@ class IikoClient:
         resp.raise_for_status()
         return resp.json().get("data", [])
 
+    def olap_columns(self, report_type: str = "SALES") -> dict:
+        """
+        Список доступных полей OLAP-отчёта данного типа
+        (GET /v2/reports/olap/columns?reportType=...). Нужен, чтобы сверить
+        точные имена полей (помеченные в ТЗ «проверить») на сервере сети.
+        Возвращает словарь, как присылает iiko: {fieldId: {...}}.
+        """
+        if not self._token:
+            self.authenticate()
+        return json.loads(self._get("v2/reports/olap/columns", {"key": self._token, "reportType": report_type}))
+
     def list_presets(self) -> list[dict]:
         """Список сохранённых OLAP-отчётов: [{"name","reportType"}]."""
         if not self._token:
