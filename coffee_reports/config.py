@@ -105,11 +105,16 @@ class Point:
 
 def _default_points() -> dict[str, Point]:
     return {
-        "92mkr": Point(
-            key="92mkr",
-            title="Moose 92 mkr",
-            iiko_department="Moose 92 mkr",   # ← сверить точное имя в iiko
-            drive_folder_name="Moose 92 mkr",
+        "zainab": Point(
+            key="zainab",
+            title="Moose Зайнаб Молл",
+            iiko_department="Moose Зайнаб Молл",   # ← сверить точное имя в iiko
+            drive_folder_name="Moose Зайнаб Молл",
+            # ВНИМАНИЕ: план (выручка/ср.чек/гостепоток) в этой точке ведётся
+            # помесячно и по сменам ПРЯМО В ТАБЛИЦЕ (столбцы D/G/J), а не здесь.
+            # Значения ниже используются только автономным extract_csv.
+            plan=Plan(revenue=14575.0, avg_check=76.0, checks=192,
+                      var_expenses_pct=0.3683, reviews_pct=0.95, sla_pct=0.10, staff=15),
         ),
     }
 
