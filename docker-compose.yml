@@ -64,5 +64,36 @@ services:
       retries: 3
       start_period: 15s
 
+  # ── Автозаполнение отчётов Coffee Moose (iiko → Google-таблица) ─────────────
+  # Переиспользует основной образ (build: .), но запускает планировщик,
+  # а не бот (свой entrypoint).
+  coffee-reports:
+    build: .
+    restart: unless-stopped
+    entrypoint: ["./entrypoint-reports.sh"]
+    environment:
+      # iiko (те же, что у бота)
+      - IIKO_SERVER_URL=${IIKO_SERVER_URL}
+      - IIKO_LOGIN=${IIKO_LOGIN}
+      - IIKO_PASSWORD=${IIKO_PASSWORD}
+      # Google OAuth аккаунта сети (token.json из base64 — как у бота)
+      - GOOGLE_CREDENTIALS_B64=${GOOGLE_CREDENTIALS_B64}
+      - GOOGLE_TOKEN_B64=${GOOGLE_TOKEN_B64}
+      # Куда писать отчёты
+      - REPORTS_ROOT_FOLDER_ID=${REPORTS_ROOT_FOLDER_ID}
+      - REPORT_TEMPLATE_ID=${REPORT_TEMPLATE_ID}
+      # Настройки точек/полей (необязательно — есть умолчания)
+      - POINTS_JSON=${POINTS_JSON}
+      - OLAP_FIELDS_JSON=${OLAP_FIELDS_JSON}
+      - OLAP_EXCLUDE_DELETED=${OLAP_EXCLUDE_DELETED:-1}
+      # Расписание
+      - REPORT_TZ=${REPORT_TZ:-Asia/Dushanbe}
+      - REPORT_FILL_TIMES=${REPORT_FILL_TIMES:-15:30,23:30}
+      - REPORT_NIGHTLY_TIME=${REPORT_NIGHTLY_TIME:-03:30}
+      - REPORT_NIGHTLY_DAYS_BACK=${REPORT_NIGHTLY_DAYS_BACK:-1}
+      - REPORT_RUN_ON_START=${REPORT_RUN_ON_START:-0}
+    volumes:
+      - registry-data:/app/data
+
 volumes:
   registry-data:
